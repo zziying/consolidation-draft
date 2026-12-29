@@ -4,6 +4,13 @@ Memory Fragment Clustering — standalone module.
 Takes a list of memory fragments (text + embedding) and discovers
 narrative clusters using Leiden community detection + LLM rerank.
 
+Three things here were learned the hard way (README section 6):
+- templated fragments (a fixed daily section, same opening every day) cluster
+  by form, not by topic -> keep them out of the seed pool (`skip_title`)
+- ranking by summed importance rewards size -> rank by how many fragments
+  are recent, summed importance only breaks ties
+- a resolution tuned by eye rots as the corpus grows -> `replay_benchmark`
+
 Dependencies: numpy, python-igraph, leidenalg
 Optional: an OpenAI-compatible LLM API for rerank (DeepSeek, OpenAI, etc.)
 """
@@ -12,6 +19,7 @@ import json
 import re
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -31,8 +39,10 @@ class Fragment:
 
 @dataclass
 class Cluster:
-    fragments: list[Fragment]
+    fragments: list[Fragment]                           # what is shown (capped)
     total_importance: float = 0.0
+    total_size: int = 0                                 # size before the cap
+    recent_count: int = 0                               # fragments newer than recent_days
     rerank_scores: dict = field(default_factory=dict)   # id -> 0/1/2
 
 
@@ -40,30 +50,14 @@ class Cluster:
 # Leiden clustering
 # ---------------------------------------------------------------------------
 
-def discover_clusters(
+def leiden_groups(
     fragments: list[Fragment],
     *,
     threshold: float = 0.50,
-    max_cluster_size: int = 10,
     resolution: float = 6.0,
-    top_n: int = 1,
-) -> list[Cluster]:
-    """
-    Cluster fragments by embedding similarity using Leiden community detection.
-
-    Args:
-        fragments: list of Fragment objects (must have embeddings)
-        threshold: minimum cosine similarity to keep an edge in the k-NN graph.
-                   Lower = more connections = bigger clusters
-        max_cluster_size: cap per cluster (keeps the top-importance fragments)
-        resolution: Leiden resolution parameter.
-                    ~1.0 → few large theme-level blobs
-                    ~6.0 → many small event-level clusters (recommended)
-        top_n: how many top clusters to return (ranked by total importance)
-
-    Returns:
-        list of Cluster objects, sorted by total importance descending
-    """
+) -> list[list[int]]:
+    """k-NN similarity graph + Leiden. Returns clusters as lists of indexes
+    into `fragments` (singletons dropped)."""
     import igraph as ig
     import leidenalg
 
@@ -106,27 +100,131 @@ def discover_clusters(
         g, leidenalg.RBConfigurationVertexPartition,
         weights="weight", resolution_parameter=resolution, seed=42,
     )
-    components = [list(c) for c in partition if len(c) >= 2]
+    return [list(c) for c in partition if len(c) >= 2]
 
+
+def discover_clusters(
+    fragments: list[Fragment],
+    *,
+    threshold: float = 0.50,
+    max_cluster_size: int = 10,
+    resolution: float = 6.0,
+    top_n: int = 3,
+    skip_title: str | None = None,
+    recent_days: int = 30,
+    now: datetime | None = None,
+) -> list[Cluster]:
+    """
+    Cluster fragments by embedding similarity using Leiden community detection.
+
+    Args:
+        fragments: list of Fragment objects (must have embeddings)
+        threshold: minimum cosine similarity to keep an edge in the k-NN graph.
+                   Lower = more connections = bigger clusters
+        max_cluster_size: how many fragments of a cluster are shown (the
+                   top-importance ones); Cluster.total_size has the real size
+        resolution: Leiden resolution parameter.
+                    ~1.0 → a few theme-level blobs
+                    ~6.0 → one cluster ≈ the material for one event page
+                    Do not retune by eye: run replay_benchmark() before and after.
+        top_n: how many clusters to return. One per run is too few: if the top
+               one turns out to be noise, the whole run found nothing.
+        skip_title: regex matched at the start of Fragment.text. Fragments that
+               match are left out of the seed pool. Use it for templated
+               fragments (e.g. a fixed daily section that always opens with
+               the same heading) — they cluster by form and take the top spot.
+        recent_days: clusters are ranked by how many of their fragments are
+               newer than this; summed importance only breaks ties. Raw summed
+               importance rewards size: a blob that has been piling up for
+               months stays on top forever. Ranking by recency also lets
+               leftovers of an already-handled cluster sink without any
+               extra bookkeeping.
+        now: reference time for recent_days (default: current UTC time).
+             Fragment.created_at must be an ISO-8601 UTC string.
+
+    Returns:
+        list of Cluster objects, best first
+    """
+    if skip_title:
+        skip = re.compile(skip_title)
+        fragments = [f for f in fragments if not skip.match(f.text)]
+
+    components = leiden_groups(fragments, threshold=threshold, resolution=resolution)
     if not components:
         return []
 
-    # Rank by total importance, take top_n
-    def score(comp):
+    cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=recent_days)).strftime("%Y-%m-%dT%H:%M:%S")
+
+    def recent(comp):
+        return sum(1 for i in comp if fragments[i].created_at >= cutoff)
+
+    def importance(comp):
         return sum(fragments[i].importance for i in comp)
 
-    components.sort(key=score, reverse=True)
+    components.sort(key=lambda comp: (recent(comp), importance(comp)), reverse=True)
     results = []
     for comp in components[:top_n]:
-        if len(comp) > max_cluster_size:
-            comp.sort(key=lambda i: fragments[i].importance, reverse=True)
-            comp = comp[:max_cluster_size]
-        cluster_frags = [fragments[i] for i in comp]
+        shown = comp
+        if len(shown) > max_cluster_size:
+            shown = sorted(shown, key=lambda i: fragments[i].importance, reverse=True)[:max_cluster_size]
+        cluster_frags = [fragments[i] for i in shown]
         results.append(Cluster(
             fragments=cluster_frags,
             total_importance=sum(f.importance for f in cluster_frags),
+            total_size=len(comp),
+            recent_count=recent(comp),
         ))
     return results
+
+
+def replay_benchmark(
+    fragments: list[Fragment],
+    truth: dict[str, str],
+    *,
+    threshold: float = 0.50,
+    resolutions: tuple[float, ...] = (1.0, 3.0, 6.0, 10.0, 15.0, 25.0),
+) -> list[dict]:
+    """
+    Measure a resolution instead of eyeballing it.
+
+    Mix fragments whose grouping you already know (e.g. the provenance
+    fragments of existing event pages) back into the seed pool, cluster, and
+    see how well the known groups come back together.
+
+    Args:
+        fragments: seed pool + the known fragments
+        truth: fragment id -> known group id (only for the known fragments)
+
+    Returns:
+        one row per resolution: clusters, precision, recall, f1 (pairwise, over
+        the known fragments only). Precision reads low when two known groups
+        cover the same thread (e.g. a page and its sequel).
+    """
+    idx = {f.id: i for i, f in enumerate(fragments)}
+    known = [fid for fid in truth if fid in idx]
+    sizes: dict[str, int] = {}
+    for fid in known:
+        sizes[truth[fid]] = sizes.get(truth[fid], 0) + 1
+    same_true = sum(n * (n - 1) // 2 for n in sizes.values())
+
+    rows = []
+    for res in resolutions:
+        groups = leiden_groups(fragments, threshold=threshold, resolution=res)
+        label = {i: gi for gi, g in enumerate(groups) for i in g}
+        per: dict[int, dict[str, int]] = {}
+        for fid in known:
+            gi = label.get(idx[fid])
+            if gi is not None:
+                per.setdefault(gi, {})
+                per[gi][truth[fid]] = per[gi].get(truth[fid], 0) + 1
+        same_pred = sum(n * (n - 1) // 2 for n in (sum(c.values()) for c in per.values()))
+        tp = sum(v * (v - 1) // 2 for c in per.values() for v in c.values())
+        p = tp / same_pred if same_pred else 0.0
+        r = tp / same_true if same_true else 0.0
+        rows.append({"resolution": res, "clusters": len(groups),
+                     "precision": round(p, 2), "recall": round(r, 2),
+                     "f1": round(2 * p * r / (p + r), 2) if p + r else 0.0})
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -254,26 +352,34 @@ def find_related(
 if __name__ == "__main__":
     # Minimal example with random embeddings (replace with real ones)
     rng = np.random.default_rng(42)
+    now = datetime(2026, 7, 31, tzinfo=timezone.utc)
 
-    # Simulate two clusters: fragments 0-4 about "topic A", 5-9 about "topic B"
-    base_a = rng.normal(size=384)
-    base_b = rng.normal(size=384)
-
+    # Three groups: an old topic, a recent topic, and a templated daily note.
+    # (resolution=1.0 because the toy graph has only three small groups;
+    #  on a real corpus keep the default and check it with replay_benchmark.)
+    bases = [rng.normal(size=384) for _ in range(3)]
+    spec = [("old topic", "2026-04-{:02d}T08:00:00", 9.0, "Trip planning, day {}"),
+            ("recent topic", "2026-07-{:02d}T08:00:00", 5.0, "Apartment hunting, day {}"),
+            ("daily note", "2026-07-{:02d}T22:00:00", 9.0, "[Daily note] entry {}")]
     frags = []
-    for i in range(10):
-        base = base_a if i < 5 else base_b
-        emb = base + rng.normal(size=384) * 0.3  # add noise
-        frags.append(Fragment(
-            id=f"frag_{i}",
-            text=f"Fragment {i} about {'topic A' if i < 5 else 'topic B'}",
-            embedding=emb.astype(np.float32),
-            importance=float(rng.integers(4, 10)),
-            created_at=f"2026-07-{10+i}",
-            tags="example",
-        ))
+    for g, (name, ts, imp, text) in enumerate(spec):
+        for i in range(5):
+            frags.append(Fragment(
+                id=f"frag_{g}{i}",
+                text=text.format(i + 1),
+                embedding=(bases[g] + rng.normal(size=384) * 0.3).astype(np.float32),
+                importance=imp,
+                created_at=ts.format(10 + i),
+                tags=name,
+            ))
 
-    clusters = discover_clusters(frags, top_n=2)
+    clusters = discover_clusters(frags, resolution=1.0, skip_title=r"\[Daily note\]", now=now)
     for i, c in enumerate(clusters):
-        print(f"\nCluster {i+1} (importance={c.total_importance:.0f}):")
+        print(f"\nCluster {i+1} (size={c.total_size}, recent={c.recent_count}, importance={c.total_importance:.0f}):")
         for f in c.fragments:
             print(f"  - {f.id}: {f.text}")
+
+    truth = {f.id: f.tags for f in frags}
+    print("\nreplay_benchmark:")
+    for row in replay_benchmark(frags, truth, resolutions=(1.0, 6.0)):
+        print(" ", row)
